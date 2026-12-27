@@ -1,0 +1,610 @@
+<channel version="4.5.2">
+  <id>4f30f59b-fbc8-411c-984b-4d138c674b49</id>
+  <nextMetaDataId>2</nextMetaDataId>
+  <name>ORU to FHIR test</name>
+  <description></description>
+  <revision>68</revision>
+  <sourceConnector version="4.5.2">
+    <metaDataId>0</metaDataId>
+    <name>sourceConnector</name>
+    <properties class="com.mirth.connect.connectors.tcp.TcpReceiverProperties" version="4.5.2">
+      <pluginProperties/>
+      <listenerConnectorProperties version="4.5.2">
+        <host>0.0.0.0</host>
+        <port>6662</port>
+      </listenerConnectorProperties>
+      <sourceConnectorProperties version="4.5.2">
+        <responseVariable>Auto-generate (Destinations completed)</responseVariable>
+        <respondAfterProcessing>true</respondAfterProcessing>
+        <processBatch>false</processBatch>
+        <firstResponse>true</firstResponse>
+        <processingThreads>1</processingThreads>
+        <resourceIds class="linked-hash-map">
+          <entry>
+            <string>Default Resource</string>
+            <string>[Default Resource]</string>
+          </entry>
+        </resourceIds>
+        <queueBufferSize>1000</queueBufferSize>
+      </sourceConnectorProperties>
+      <transmissionModeProperties class="com.mirth.connect.plugins.mllpmode.MLLPModeProperties">
+        <pluginPointName>MLLP</pluginPointName>
+        <startOfMessageBytes>0B</startOfMessageBytes>
+        <endOfMessageBytes>1C0D</endOfMessageBytes>
+        <useMLLPv2>false</useMLLPv2>
+        <ackBytes>06</ackBytes>
+        <nackBytes>15</nackBytes>
+        <maxRetries>2</maxRetries>
+      </transmissionModeProperties>
+      <serverMode>true</serverMode>
+      <remoteAddress></remoteAddress>
+      <remotePort></remotePort>
+      <overrideLocalBinding>false</overrideLocalBinding>
+      <reconnectInterval>5000</reconnectInterval>
+      <receiveTimeout>0</receiveTimeout>
+      <bufferSize>65536</bufferSize>
+      <maxConnections>10</maxConnections>
+      <keepConnectionOpen>true</keepConnectionOpen>
+      <dataTypeBinary>false</dataTypeBinary>
+      <charsetEncoding>DEFAULT_ENCODING</charsetEncoding>
+      <respondOnNewConnection>0</respondOnNewConnection>
+      <responseAddress></responseAddress>
+      <responsePort></responsePort>
+    </properties>
+    <transformer version="4.5.2">
+      <elements>
+        <com.mirth.connect.plugins.javascriptstep.JavaScriptStep version="4.5.2">
+          <sequenceNumber>0</sequenceNumber>
+          <enabled>true</enabled>
+          <script>// ORU-to-FHIR Source Transformer
+// Converts HL7 ORU^R01 lab result messages into a FHIR R4 transaction
+// Bundle of Observations linked to an existing Patient on HAPI.
+
+logger.info(&apos;Transformer started&apos;);
+
+var DEBUG = false;  // flip to true when troubleshooting, false before export
+
+if (DEBUG) channelMap.put(&apos;debug_transformer_started&apos;, &apos;yes&apos;);
+
+importPackage(org.apache.http.client.methods);
+importPackage(org.apache.http.impl.client);
+importPackage(org.apache.http.util);
+importPackage(org.apache.http.client.config);
+
+// ---- 1. Validate: reject early if required fields are missing ----
+var patientIdentifier = msg[&apos;PID&apos;][&apos;PID.3&apos;][&apos;PID.3.1&apos;].toString();
+if (patientIdentifier == &apos;&apos;) { throw &apos;PID-3 (MRN) is blank. Not creating a new patient.&apos;; }
+
+var obxCount = msg[&apos;OBX&apos;].length();
+if (obxCount == 0) { throw &apos;Message has no OBX result lines. Nothing to save.&apos;; }
+
+var obrCount = msg[&apos;OBR&apos;].length();
+if (obrCount == 0) { throw &apos;Message has no OBR line. Cannot build result IDs.&apos;; }
+
+var accession = msg[&apos;OBR&apos;][&apos;OBR.3&apos;][&apos;OBR.3.1&apos;].toString();
+if (accession == &apos;&apos;) { throw &apos;OBR-3 (accession) is blank. Cannot build result IDs.&apos;; }
+
+if (DEBUG) channelMap.put(&apos;debug_msgTime&apos;, msg[&apos;MSH&apos;][&apos;MSH.7&apos;][&apos;MSH.7.1&apos;].toString());
+
+// ---- 2. Find the patient on HAPI (never create one from a lab message) ----
+// Labs reference an existing patient. If the ADT hasn&apos;t arrived yet,
+// we halt rather than creating a stub patient with no demographics.
+// The system prefix ensures we only match UC Health patients.
+var requestConfig = RequestConfig.custom()
+    .setConnectTimeout(10000)
+    .setSocketTimeout(10000)
+    .build();
+var httpClient = HttpClients.custom()
+    .setDefaultRequestConfig(requestConfig)
+    .build();
+
+var getRequest = new HttpGet(&apos;https://hapi.fhir.org/baseR4/Patient?identifier=urn:uchealth:mrn%7C&apos; + patientIdentifier);
+getRequest.setHeader(&apos;Accept&apos;, &apos;application/fhir+json&apos;);
+
+var httpResponse = httpClient.execute(getRequest);
+var responseCode = httpResponse.getStatusLine().getStatusCode();
+var responseBody = EntityUtils.toString(httpResponse.getEntity());
+httpClient.close();
+
+if (DEBUG) channelMap.put(&apos;debug_responseCode&apos;, responseCode);
+if (DEBUG) channelMap.put(&apos;debug_responseBody&apos;, responseBody);
+
+if (responseCode != 200) { throw &apos;Patient search failed. HTTP &apos; + responseCode; }
+
+var patientBundle = JSON.parse(responseBody);
+if (!(patientBundle.total &gt; 0)) {
+  throw &apos;No patient found for MRN &apos; + patientIdentifier + &apos;. Not creating a new patient.&apos;;
+}
+var patientId = patientBundle.entry[0].resource.id;
+logger.info(&apos;Patient found. ID: &apos; + patientId);
+
+// ---- 3. Build one Observation per numeric result ----
+// DB connection uses Configuration Map so credentials stay out of code.
+var dbConn = DatabaseConnectionFactory.createDatabaseConnection(configurationMap.get(&apos;db_driver&apos;), configurationMap.get(&apos;db_url&apos;), &apos;postgres&apos;, configurationMap.get(&apos;db_password&apos;));
+var nmCount = 0;
+var incomingTime = msg[&apos;MSH&apos;][&apos;MSH.7&apos;][&apos;MSH.7.1&apos;].toString();
+var bundleEntries = [];
+
+// Collect ST (string/text) OBX lines as comments, keyed by their test code.
+// This way each comment attaches only to the Observation whose test code
+// matches, not to every result in the message.
+var commentsByCode = {};
+for (var j = 0; j &lt; obxCount; j++) {
+  if (msg[&apos;OBX&apos;][j][&apos;OBX.2&apos;][&apos;OBX.2.1&apos;].toString() == &apos;ST&apos;) {
+    var commentCode = msg[&apos;OBX&apos;][j][&apos;OBX.3&apos;][&apos;OBX.3.1&apos;].toString();
+    var c = msg[&apos;OBX&apos;][j][&apos;OBX.5&apos;][&apos;OBX.5.1&apos;].toString();
+    if (c != &apos;&apos;) {
+      if (!commentsByCode[commentCode]) {
+        commentsByCode[commentCode] = c;
+      } else {
+        commentsByCode[commentCode] = commentsByCode[commentCode] + &apos;; &apos; + c;
+      }
+    }
+  }
+}
+if (DEBUG) channelMap.put(&apos;debug_commentsByCode&apos;, JSON.stringify(commentsByCode));
+
+try {
+  for (var i = 0; i &lt; obxCount; i++) {
+    var obxType = msg[&apos;OBX&apos;][i][&apos;OBX.2&apos;][&apos;OBX.2.1&apos;].toString();
+    var localCode = msg[&apos;OBX&apos;][i][&apos;OBX.3&apos;][&apos;OBX.3.1&apos;].toString();
+    var localDisplay = msg[&apos;OBX&apos;][i][&apos;OBX.3&apos;][&apos;OBX.3.2&apos;].toString();
+    var resultText = msg[&apos;OBX&apos;][i][&apos;OBX.5&apos;][&apos;OBX.5.1&apos;].toString();
+    var resultUnit = msg[&apos;OBX&apos;][i][&apos;OBX.6&apos;][&apos;OBX.6.1&apos;].toString();
+    var obsStatus = msg[&apos;OBX&apos;][i][&apos;OBX.11&apos;][&apos;OBX.11.1&apos;].toString();
+    var resultId = accession + &apos;-&apos; + msg[&apos;OBX&apos;][i][&apos;OBX.1&apos;][&apos;OBX.1.1&apos;].toString();
+
+    if (DEBUG) channelMap.put(&apos;debug_code_&apos; + i, localCode);
+    if (DEBUG) channelMap.put(&apos;debug_value_&apos; + i, resultText);
+    if (DEBUG) channelMap.put(&apos;debug_type_&apos; + i, obxType);
+
+    // Only process numeric (NM) results. ST lines were already collected as comments above.
+    if (obxType == &apos;NM&apos;) {
+      nmCount++;
+      if (DEBUG) channelMap.put(&apos;debug_resultId_&apos; + i, resultId);
+      if (DEBUG) channelMap.put(&apos;debug_obsStatus&apos;, obsStatus);
+
+      // Translate the lab&apos;s local code to LOINC using the crosswalk table.
+      // Unknown codes halt the message so we never store unmapped results.
+      var cwParams = new java.util.ArrayList();
+      cwParams.add(localCode);
+      var cwRs = dbConn.executeCachedQuery(&quot;SELECT loinc_code FROM code_crosswalk WHERE local_code = ?&quot;, cwParams);
+      var loincCode = cwRs.next() ? cwRs.getString(&apos;loinc_code&apos;) : &apos;&apos;;
+      if (DEBUG) channelMap.put(&apos;debug_loinc_&apos; + i, loincCode == &apos;&apos; ? &apos;NOT FOUND&apos; : loincCode);
+      if (loincCode == &apos;&apos;) {
+        throw &apos;Unknown local code &apos; + localCode + &apos;. Not in code_crosswalk. Not saving this message.&apos;;
+      }
+
+      // Stale check per result: a resend of an older message must not
+      // overwrite a newer result that already arrived for the same test.
+      var logParams = new java.util.ArrayList();
+      logParams.add(resultId);
+      var logRs = dbConn.executeCachedQuery(&quot;SELECT msg_time FROM message_log WHERE result_id = ?&quot;, logParams);
+      var storedTime = logRs.next() ? logRs.getString(&apos;msg_time&apos;) : &apos;&apos;;
+      if (DEBUG) channelMap.put(&apos;debug_storedTime_&apos; + i, storedTime == &apos;&apos; ? &apos;NONE&apos; : storedTime);
+      var isStale = (storedTime != &apos;&apos; &amp;&amp; Number(storedTime) &gt;= Number(incomingTime));
+      if (DEBUG) channelMap.put(&apos;debug_stale_&apos; + i, isStale);
+      if (isStale) { if (DEBUG) channelMap.put(&apos;debug_skipped_&apos; + i, &apos;yes&apos;); continue; }
+
+      // Log as JSON so no delimiter collision can corrupt the data.
+      // The response transformer parses this with JSON.parse().
+      channelMap.put(&apos;log_&apos; + i, JSON.stringify({resultId: resultId, msgTime: incomingTime, status: obsStatus, value: resultText}));
+
+      // HL7 status letter to FHIR status word
+      var fhirStatus = &apos;unknown&apos;;
+      if (obsStatus == &apos;F&apos;) { fhirStatus = &apos;final&apos;; }
+      else if (obsStatus == &apos;P&apos;) { fhirStatus = &apos;preliminary&apos;; }
+      else if (obsStatus == &apos;C&apos;) { fhirStatus = &apos;corrected&apos;; }
+
+      // Handle comparator: values like &quot;&lt;0.5&quot; or &quot;&gt;100&quot; carry a prefix.
+      // Only add comparator to FHIR when present, because an empty string
+      // fails validation on strict servers (Epic, Cerner).
+      var fhirComparator = &apos;&apos;;
+      var fhirValue;
+      if (resultText.startsWith(&apos;&lt;&apos;) || resultText.startsWith(&apos;&gt;&apos;)) {
+        fhirComparator = resultText.substring(0, 1);
+        fhirValue = parseFloat(resultText.substring(1));
+      } else {
+        fhirValue = parseFloat(resultText);
+      }
+
+      var fhirObservation = {
+        &quot;resourceType&quot;: &quot;Observation&quot;,
+        &quot;status&quot;: fhirStatus,
+        &quot;identifier&quot;: [{ &quot;system&quot;: &quot;urn:uchealth:meridian-result&quot;, &quot;value&quot;: resultId }],
+        &quot;subject&quot;: { &quot;reference&quot;: &quot;Patient/&quot; + patientId },
+        &quot;code&quot;: {
+          &quot;coding&quot;: [{
+            &quot;system&quot;: &quot;http://loinc.org&quot;,
+            &quot;code&quot;: loincCode,
+            &quot;display&quot;: localDisplay
+          }]
+        },
+        &quot;valueQuantity&quot;: {
+          &quot;value&quot;: fhirValue,
+          &quot;unit&quot;: resultUnit,
+          &quot;system&quot;: &quot;http://unitsofmeasure.org&quot;,
+          &quot;code&quot;: resultUnit
+        }
+      };
+      // Only add comparator when the value actually had &lt; or &gt;
+      if (fhirComparator) { fhirObservation.valueQuantity.comparator = fhirComparator; }
+      // Attach comment only to the Observation whose test code matches
+      if (commentsByCode[localCode]) { fhirObservation.note = [{ &quot;text&quot;: commentsByCode[localCode] }]; }
+      channelMap.put(&apos;fhirObservation_&apos; + i, JSON.stringify(fhirObservation));
+      bundleEntries.push({
+        &quot;resource&quot;: fhirObservation,
+        &quot;request&quot;: { &quot;method&quot;: &quot;PUT&quot;, &quot;url&quot;: &quot;Observation?identifier=urn:uchealth:meridian-result|&quot; + resultId }
+      });
+    }
+  }
+} finally {
+  dbConn.close();   // runs even if the loop throws
+}
+
+// ---- 4. Package the transaction Bundle ----
+var fhirBundle = { &quot;resourceType&quot;: &quot;Bundle&quot;, &quot;type&quot;: &quot;transaction&quot;, &quot;entry&quot;: bundleEntries };
+channelMap.put(&apos;fhirBundle&apos;, JSON.stringify(fhirBundle));
+if (bundleEntries.length == 0) {
+  channelMap.put(&apos;debug_nothingToSend&apos;, &apos;yes&apos;);
+}
+if (DEBUG) channelMap.put(&apos;debug_nmCount&apos;, nmCount);
+channelMap.put(&apos;debug_obxCount&apos;, String(obxCount));
+channelMap.put(&apos;Content-Type&apos;, &apos;application/fhir+json&apos;);
+
+logger.info(&apos;Transformer finished&apos;);
+if (DEBUG) channelMap.put(&apos;debug_transformer_finished&apos;, &apos;yes&apos;);</script>
+        </com.mirth.connect.plugins.javascriptstep.JavaScriptStep>
+      </elements>
+      <inboundTemplate encoding="base64"></inboundTemplate>
+      <outboundTemplate encoding="base64"></outboundTemplate>
+      <inboundDataType>HL7V2</inboundDataType>
+      <outboundDataType>HL7V2</outboundDataType>
+      <inboundProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2DataTypeProperties" version="4.5.2">
+        <serializationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2SerializationProperties" version="4.5.2">
+          <handleRepetitions>true</handleRepetitions>
+          <handleSubcomponents>true</handleSubcomponents>
+          <useStrictParser>false</useStrictParser>
+          <useStrictValidation>false</useStrictValidation>
+          <stripNamespaces>false</stripNamespaces>
+          <segmentDelimiter>\r</segmentDelimiter>
+          <convertLineBreaks>true</convertLineBreaks>
+        </serializationProperties>
+        <deserializationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2DeserializationProperties" version="4.5.2">
+          <useStrictParser>false</useStrictParser>
+          <useStrictValidation>false</useStrictValidation>
+          <segmentDelimiter>\r</segmentDelimiter>
+        </deserializationProperties>
+        <batchProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2BatchProperties" version="4.5.2">
+          <splitType>MSH_Segment</splitType>
+          <batchScript></batchScript>
+        </batchProperties>
+        <responseGenerationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2ResponseGenerationProperties" version="4.5.2">
+          <segmentDelimiter>\r</segmentDelimiter>
+          <successfulACKCode>AA</successfulACKCode>
+          <successfulACKMessage></successfulACKMessage>
+          <errorACKCode>AE</errorACKCode>
+          <errorACKMessage>An Error Occurred Processing Message.</errorACKMessage>
+          <rejectedACKCode>AR</rejectedACKCode>
+          <rejectedACKMessage>Message Rejected.</rejectedACKMessage>
+          <msh15ACKAccept>false</msh15ACKAccept>
+          <dateFormat>yyyyMMddHHmmss.SSS</dateFormat>
+        </responseGenerationProperties>
+        <responseValidationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2ResponseValidationProperties" version="4.5.2">
+          <successfulACKCode>AA,CA</successfulACKCode>
+          <errorACKCode>AE,CE</errorACKCode>
+          <rejectedACKCode>AR,CR</rejectedACKCode>
+          <validateMessageControlId>true</validateMessageControlId>
+          <originalMessageControlId>Destination_Encoded</originalMessageControlId>
+          <originalIdMapVariable></originalIdMapVariable>
+        </responseValidationProperties>
+      </inboundProperties>
+      <outboundProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2DataTypeProperties" version="4.5.2">
+        <serializationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2SerializationProperties" version="4.5.2">
+          <handleRepetitions>true</handleRepetitions>
+          <handleSubcomponents>true</handleSubcomponents>
+          <useStrictParser>false</useStrictParser>
+          <useStrictValidation>false</useStrictValidation>
+          <stripNamespaces>false</stripNamespaces>
+          <segmentDelimiter>\r</segmentDelimiter>
+          <convertLineBreaks>true</convertLineBreaks>
+        </serializationProperties>
+        <deserializationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2DeserializationProperties" version="4.5.2">
+          <useStrictParser>false</useStrictParser>
+          <useStrictValidation>false</useStrictValidation>
+          <segmentDelimiter>\r</segmentDelimiter>
+        </deserializationProperties>
+        <batchProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2BatchProperties" version="4.5.2">
+          <splitType>MSH_Segment</splitType>
+          <batchScript></batchScript>
+        </batchProperties>
+        <responseGenerationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2ResponseGenerationProperties" version="4.5.2">
+          <segmentDelimiter>\r</segmentDelimiter>
+          <successfulACKCode>AA</successfulACKCode>
+          <successfulACKMessage></successfulACKMessage>
+          <errorACKCode>AE</errorACKCode>
+          <errorACKMessage>An Error Occurred Processing Message.</errorACKMessage>
+          <rejectedACKCode>AR</rejectedACKCode>
+          <rejectedACKMessage>Message Rejected.</rejectedACKMessage>
+          <msh15ACKAccept>false</msh15ACKAccept>
+          <dateFormat>yyyyMMddHHmmss.SSS</dateFormat>
+        </responseGenerationProperties>
+        <responseValidationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2ResponseValidationProperties" version="4.5.2">
+          <successfulACKCode>AA,CA</successfulACKCode>
+          <errorACKCode>AE,CE</errorACKCode>
+          <rejectedACKCode>AR,CR</rejectedACKCode>
+          <validateMessageControlId>true</validateMessageControlId>
+          <originalMessageControlId>Destination_Encoded</originalMessageControlId>
+          <originalIdMapVariable></originalIdMapVariable>
+        </responseValidationProperties>
+      </outboundProperties>
+    </transformer>
+    <filter version="4.5.2">
+      <elements/>
+    </filter>
+    <transportName>TCP Listener</transportName>
+    <mode>SOURCE</mode>
+    <enabled>true</enabled>
+    <waitForPrevious>true</waitForPrevious>
+  </sourceConnector>
+  <destinationConnectors>
+    <connector version="4.5.2">
+      <metaDataId>1</metaDataId>
+      <name>Destination 1</name>
+      <properties class="com.mirth.connect.connectors.http.HttpDispatcherProperties" version="4.5.2">
+        <pluginProperties/>
+        <destinationConnectorProperties version="4.5.2">
+          <queueEnabled>true</queueEnabled>
+          <sendFirst>true</sendFirst>
+          <retryIntervalMillis>10000</retryIntervalMillis>
+          <regenerateTemplate>false</regenerateTemplate>
+          <retryCount>0</retryCount>
+          <rotate>false</rotate>
+          <includeFilterTransformer>false</includeFilterTransformer>
+          <threadCount>1</threadCount>
+          <threadAssignmentVariable></threadAssignmentVariable>
+          <validateResponse>false</validateResponse>
+          <resourceIds class="linked-hash-map">
+            <entry>
+              <string>Default Resource</string>
+              <string>[Default Resource]</string>
+            </entry>
+          </resourceIds>
+          <queueBufferSize>1000</queueBufferSize>
+          <reattachAttachments>true</reattachAttachments>
+        </destinationConnectorProperties>
+        <host>https://hapi.fhir.org/baseR4</host>
+        <useProxyServer>false</useProxyServer>
+        <proxyAddress></proxyAddress>
+        <proxyPort></proxyPort>
+        <method>post</method>
+        <headers class="linked-hash-map"/>
+        <parameters class="linked-hash-map"/>
+        <useHeadersVariable>false</useHeadersVariable>
+        <headersVariable></headersVariable>
+        <useParametersVariable>false</useParametersVariable>
+        <parametersVariable></parametersVariable>
+        <responseXmlBody>false</responseXmlBody>
+        <responseParseMultipart>true</responseParseMultipart>
+        <responseIncludeMetadata>false</responseIncludeMetadata>
+        <responseBinaryMimeTypes>application/.*(?&lt;!json|xml)$|image/.*|video/.*|audio/.*</responseBinaryMimeTypes>
+        <responseBinaryMimeTypesRegex>true</responseBinaryMimeTypesRegex>
+        <multipart>false</multipart>
+        <useAuthentication>false</useAuthentication>
+        <authenticationType>Basic</authenticationType>
+        <usePreemptiveAuthentication>false</usePreemptiveAuthentication>
+        <username></username>
+        <password></password>
+        <content>  ${fhirBundle}
+
+</content>
+        <contentType>application/fhir+json</contentType>
+        <dataTypeBinary>false</dataTypeBinary>
+        <charset>UTF-8</charset>
+        <socketTimeout>30000</socketTimeout>
+      </properties>
+      <transformer version="4.5.2">
+        <elements/>
+        <inboundTemplate encoding="base64"></inboundTemplate>
+        <outboundTemplate encoding="base64"></outboundTemplate>
+        <inboundDataType>HL7V2</inboundDataType>
+        <outboundDataType>HL7V2</outboundDataType>
+        <inboundProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2DataTypeProperties" version="4.5.2">
+          <serializationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2SerializationProperties" version="4.5.2">
+            <handleRepetitions>true</handleRepetitions>
+            <handleSubcomponents>true</handleSubcomponents>
+            <useStrictParser>false</useStrictParser>
+            <useStrictValidation>false</useStrictValidation>
+            <stripNamespaces>false</stripNamespaces>
+            <segmentDelimiter>\r</segmentDelimiter>
+            <convertLineBreaks>true</convertLineBreaks>
+          </serializationProperties>
+          <deserializationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2DeserializationProperties" version="4.5.2">
+            <useStrictParser>false</useStrictParser>
+            <useStrictValidation>false</useStrictValidation>
+            <segmentDelimiter>\r</segmentDelimiter>
+          </deserializationProperties>
+          <batchProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2BatchProperties" version="4.5.2">
+            <splitType>MSH_Segment</splitType>
+            <batchScript></batchScript>
+          </batchProperties>
+          <responseGenerationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2ResponseGenerationProperties" version="4.5.2">
+            <segmentDelimiter>\r</segmentDelimiter>
+            <successfulACKCode>AA</successfulACKCode>
+            <successfulACKMessage></successfulACKMessage>
+            <errorACKCode>AE</errorACKCode>
+            <errorACKMessage>An Error Occurred Processing Message.</errorACKMessage>
+            <rejectedACKCode>AR</rejectedACKCode>
+            <rejectedACKMessage>Message Rejected.</rejectedACKMessage>
+            <msh15ACKAccept>false</msh15ACKAccept>
+            <dateFormat>yyyyMMddHHmmss.SSS</dateFormat>
+          </responseGenerationProperties>
+          <responseValidationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2ResponseValidationProperties" version="4.5.2">
+            <successfulACKCode>AA,CA</successfulACKCode>
+            <errorACKCode>AE,CE</errorACKCode>
+            <rejectedACKCode>AR,CR</rejectedACKCode>
+            <validateMessageControlId>true</validateMessageControlId>
+            <originalMessageControlId>Destination_Encoded</originalMessageControlId>
+            <originalIdMapVariable></originalIdMapVariable>
+          </responseValidationProperties>
+        </inboundProperties>
+        <outboundProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2DataTypeProperties" version="4.5.2">
+          <serializationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2SerializationProperties" version="4.5.2">
+            <handleRepetitions>true</handleRepetitions>
+            <handleSubcomponents>true</handleSubcomponents>
+            <useStrictParser>false</useStrictParser>
+            <useStrictValidation>false</useStrictValidation>
+            <stripNamespaces>false</stripNamespaces>
+            <segmentDelimiter>\r</segmentDelimiter>
+            <convertLineBreaks>true</convertLineBreaks>
+          </serializationProperties>
+          <deserializationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2DeserializationProperties" version="4.5.2">
+            <useStrictParser>false</useStrictParser>
+            <useStrictValidation>false</useStrictValidation>
+            <segmentDelimiter>\r</segmentDelimiter>
+          </deserializationProperties>
+          <batchProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2BatchProperties" version="4.5.2">
+            <splitType>MSH_Segment</splitType>
+            <batchScript></batchScript>
+          </batchProperties>
+          <responseGenerationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2ResponseGenerationProperties" version="4.5.2">
+            <segmentDelimiter>\r</segmentDelimiter>
+            <successfulACKCode>AA</successfulACKCode>
+            <successfulACKMessage></successfulACKMessage>
+            <errorACKCode>AE</errorACKCode>
+            <errorACKMessage>An Error Occurred Processing Message.</errorACKMessage>
+            <rejectedACKCode>AR</rejectedACKCode>
+            <rejectedACKMessage>Message Rejected.</rejectedACKMessage>
+            <msh15ACKAccept>false</msh15ACKAccept>
+            <dateFormat>yyyyMMddHHmmss.SSS</dateFormat>
+          </responseGenerationProperties>
+          <responseValidationProperties class="com.mirth.connect.plugins.datatypes.hl7v2.HL7v2ResponseValidationProperties" version="4.5.2">
+            <successfulACKCode>AA,CA</successfulACKCode>
+            <errorACKCode>AE,CE</errorACKCode>
+            <rejectedACKCode>AR,CR</rejectedACKCode>
+            <validateMessageControlId>true</validateMessageControlId>
+            <originalMessageControlId>Destination_Encoded</originalMessageControlId>
+            <originalIdMapVariable></originalIdMapVariable>
+          </responseValidationProperties>
+        </outboundProperties>
+      </transformer>
+      <responseTransformer version="4.5.2">
+        <elements>
+          <com.mirth.connect.plugins.javascriptstep.JavaScriptStep version="4.5.2">
+            <sequenceNumber>0</sequenceNumber>
+            <enabled>true</enabled>
+            <script>var statusCode = parseInt(connectorMap.get(&apos;responseStatusCode&apos;));
+channelMap.put(&apos;debug_destStatus&apos;, statusCode);
+
+if (statusCode &gt;= 400 &amp;&amp; statusCode &lt; 500 &amp;&amp; statusCode != 408 &amp;&amp; statusCode != 429) {
+  responseStatus = ERROR;
+  responseStatusMessage = &apos;HTTP &apos; + statusCode + &apos; from FHIR server. Retrying will not help.&apos;;
+}
+if (statusCode == 200) {
+  var logConn = DatabaseConnectionFactory.createDatabaseConnection(configurationMap.get(&apos;db_driver&apos;), configurationMap.get(&apos;db_url&apos;), &apos;postgres&apos;, configurationMap.get(&apos;db_password&apos;));
+  try {
+    var n = parseInt(String(channelMap.get(&apos;debug_obxCount&apos;)));
+    for (var k = 0; k &lt; n; k++) {
+      var note = channelMap.get(&apos;log_&apos; + k);
+      if (note == null) { continue; }
+      var p = JSON.parse(String(note));
+      var lp = new java.util.ArrayList();
+      lp.add(p.resultId); lp.add(p.msgTime); lp.add(p.status); lp.add(p.value);
+      logConn.executeUpdate(&quot;INSERT INTO message_log (result_id, msg_time, status, value) VALUES (?, ?, ?, ?) ON CONFLICT (result_id) DO UPDATE SET msg_time = EXCLUDED.msg_time, status = EXCLUDED.status, value = EXCLUDED.value WHERE message_log.msg_time &lt; EXCLUDED.msg_time&quot;, lp);
+    }
+  } finally { logConn.close(); }
+}</script>
+          </com.mirth.connect.plugins.javascriptstep.JavaScriptStep>
+        </elements>
+        <inboundTemplate encoding="base64"></inboundTemplate>
+        <outboundTemplate encoding="base64"></outboundTemplate>
+        <inboundDataType>RAW</inboundDataType>
+        <outboundDataType>RAW</outboundDataType>
+        <inboundProperties class="com.mirth.connect.plugins.datatypes.raw.RawDataTypeProperties" version="4.5.2">
+          <batchProperties class="com.mirth.connect.plugins.datatypes.raw.RawBatchProperties" version="4.5.2">
+            <splitType>JavaScript</splitType>
+            <batchScript></batchScript>
+          </batchProperties>
+        </inboundProperties>
+        <outboundProperties class="com.mirth.connect.plugins.datatypes.raw.RawDataTypeProperties" version="4.5.2">
+          <batchProperties class="com.mirth.connect.plugins.datatypes.raw.RawBatchProperties" version="4.5.2">
+            <splitType>JavaScript</splitType>
+            <batchScript></batchScript>
+          </batchProperties>
+        </outboundProperties>
+      </responseTransformer>
+      <filter version="4.5.2">
+        <elements>
+          <com.mirth.connect.plugins.javascriptrule.JavaScriptRule version="4.5.2">
+            <sequenceNumber>0</sequenceNumber>
+            <enabled>true</enabled>
+            <script>return channelMap.get(&apos;debug_nothingToSend&apos;) != &apos;yes&apos;;</script>
+          </com.mirth.connect.plugins.javascriptrule.JavaScriptRule>
+        </elements>
+      </filter>
+      <transportName>HTTP Sender</transportName>
+      <mode>DESTINATION</mode>
+      <enabled>true</enabled>
+      <waitForPrevious>true</waitForPrevious>
+    </connector>
+  </destinationConnectors>
+  <preprocessingScript>// Modify the message variable below to pre process data
+return message;</preprocessingScript>
+  <postprocessingScript>// This script executes once after a message has been processed
+// Responses returned from here will be stored as &quot;Postprocessor&quot; in the response map
+return;</postprocessingScript>
+  <deployScript>// This script executes once when the channel is deployed
+// You only have access to the globalMap and globalChannelMap here to persist data
+return;</deployScript>
+  <undeployScript>// This script executes once when the channel is undeployed
+// You only have access to the globalMap and globalChannelMap here to persist data
+return;</undeployScript>
+  <properties version="4.5.2">
+    <clearGlobalChannelMap>true</clearGlobalChannelMap>
+    <messageStorageMode>DEVELOPMENT</messageStorageMode>
+    <encryptData>false</encryptData>
+    <encryptAttachments>false</encryptAttachments>
+    <encryptCustomMetaData>false</encryptCustomMetaData>
+    <removeContentOnCompletion>false</removeContentOnCompletion>
+    <removeOnlyFilteredOnCompletion>false</removeOnlyFilteredOnCompletion>
+    <removeAttachmentsOnCompletion>false</removeAttachmentsOnCompletion>
+    <initialState>STARTED</initialState>
+    <storeAttachments>true</storeAttachments>
+    <metaDataColumns>
+      <metaDataColumn>
+        <name>SOURCE</name>
+        <type>STRING</type>
+        <mappingName>mirth_source</mappingName>
+      </metaDataColumn>
+      <metaDataColumn>
+        <name>TYPE</name>
+        <type>STRING</type>
+        <mappingName>mirth_type</mappingName>
+      </metaDataColumn>
+    </metaDataColumns>
+    <attachmentProperties version="4.5.2">
+      <type>None</type>
+      <properties/>
+    </attachmentProperties>
+    <resourceIds class="linked-hash-map">
+      <entry>
+        <string>Default Resource</string>
+        <string>[Default Resource]</string>
+      </entry>
+    </resourceIds>
+  </properties>
+  <exportData>
+    <metadata>
+      <enabled>true</enabled>
+      <lastModified>
+        <time>1798371087009</time>
+        <timezone>Asia/Calcutta</timezone>
+      </lastModified>
+      <pruningSettings>
+        <archiveEnabled>true</archiveEnabled>
+        <pruneErroredMessages>false</pruneErroredMessages>
+      </pruningSettings>
+      <userId>1</userId>
+    </metadata>
+  </exportData>
+</channel>
